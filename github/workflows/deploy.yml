@@ -1,0 +1,70 @@
+name: Deploy NEXA
+on: workflow_dispatch
+permissions: { contents: write, pages: write, id-token: write }
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: { name: github-pages }
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+      AI_PROVIDER: ${{ secrets.AI_PROVIDER }}
+      AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      AI_MODEL: ${{ secrets.AI_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Put project files in the repository (never overwrites)
+        run: |
+          if [ -f nexa.zip ]; then
+            unzip -q -o nexa.zip -d /tmp/nexa
+            cp -an /tmp/nexa/. . || true
+            test -f package.json
+            git add -A -- . ':!.github'
+            git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Extract NEXA" || echo "Already extracted"
+            git push
+          fi
+      - name: Check secrets
+        run: |
+          for v in SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD REF AI_PROVIDER AI_API_KEY AI_MODEL; do
+            [ -n "${!v}" ] || { echo "::error::Files are extracted. Now add the missing secret: ${v/REF/SUPABASE_PROJECT_REF}"; exit 1; }
+          done
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install -g supabase@3.8.0
+      - name: Test, set up backend, build
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm test
+          [ -f supabase/config.toml ] || supabase init
+          supabase link --project-ref "$REF"
+          q() { curl -fsS -X POST "https://api.supabase.com/v1/projects/$REF/database/query" -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" -H "Content-Type: application/json" -d "$(jq -n --arg q "$1" '{query:$q}')" | jq -r '.[0].n'; }
+          T="('profiles','conversations','messages','saved_items','tasks','goals','habits','learning_plans','user_preferences','usage_records')"
+          HAVE=$(q "select count(*) n from pg_tables where schemaname='public' and tablename in $T")
+          if [ "$HAVE" != 0 ]; then
+            SAFE=$(q "select count(*) n from pg_tables where schemaname='public' and rowsecurity and tablename in $T")
+            [ "$HAVE" = 10 ] && [ "$SAFE" = 10 ] || { echo "::error::Existing tables do not match NEXA ($HAVE found, $SAFE protected). Nothing was changed."; exit 1; }
+            supabase migration repair --remote --status applied 0001
+            col() { q "select count(*) n from information_schema.columns where table_schema='public' and table_name='$1' and column_name='$2'"; }
+            [ "$(col habits last_done)" = 0 ] || supabase migration repair --remote --status applied 0002
+            [ "$(col saved_items folder)" = 0 ] || supabase migration repair --remote --status applied 0003
+          fi
+          supabase db push --remote --yes
+          supabase secrets set AI_PROVIDER="$AI_PROVIDER" AI_API_KEY="$AI_API_KEY" AI_MODEL="$AI_MODEL"
+          supabase functions deploy chat --use-api --no-verify-jwt
+          echo "function deployed"
+          KEY=$(supabase projects api-keys -o json | jq -r '.. | objects | select(.name=="anon") | .api_key')
+          echo "EXPO_PUBLIC_SUPABASE_URL=https://$REF.supabase.co" > .env
+          echo "EXPO_PUBLIC_SUPABASE_ANON_KEY=$KEY" >> .env
+          SITE="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          node -e "const f=require('fs'),a=require('./app.json');a.expo.experiments={baseUrl:'/${GITHUB_REPOSITORY#*/}'};f.writeFileSync('app.json',JSON.stringify(a))"
+          npm run build:web
+          cp dist/index.html dist/404.html
+          curl -fsS -X PATCH "https://api.supabase.com/v1/projects/$REF/config/auth" \
+            -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" -H "Content-Type: application/json" \
+            -d "{\"site_url\":\"$SITE/\",\"uri_allow_list\":\"$SITE/**\"}" > /dev/null
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: dist }
+      - uses: actions/deploy-pages@v4
